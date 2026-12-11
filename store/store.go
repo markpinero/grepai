@@ -97,26 +97,37 @@ type VectorStore interface {
 	GetAllChunks(ctx context.Context) ([]Chunk, error)
 }
 
+// CacheKey identifies a cached embedding. ContentHash covers the chunk body
+// only, while the embedded text starts with a "File: <path>" header, so a
+// stored vector is only reusable for the same header: ContentPrefix is that
+// header, and a cached chunk matches only when its stored content starts
+// with it.
+type CacheKey struct {
+	ContentHash   string
+	ContentPrefix string
+}
+
 // EmbeddingCache is an optional interface that VectorStore implementations can
 // provide to enable content-addressed embedding deduplication. When a store
 // implements this interface, the indexer will look up existing embeddings by
 // content hash before calling the embedder, avoiding redundant API calls for
 // identical content (e.g., across git worktrees).
 type EmbeddingCache interface {
-	// LookupByContentHash returns the embedding vector for the given content hash.
-	// Returns (vector, true, nil) if found, (nil, false, nil) if not found.
-	LookupByContentHash(ctx context.Context, contentHash string) ([]float32, bool, error)
+	// LookupByContentHash returns the embedding vector cached for the given
+	// content hash and content prefix. Returns (vector, true, nil) if found,
+	// (nil, false, nil) if not found.
+	LookupByContentHash(ctx context.Context, contentHash, contentPrefix string) ([]float32, bool, error)
 }
 
 // BatchEmbeddingCache is an optional extension of EmbeddingCache that resolves
-// many content hashes in one store round trip. Remote backends pay one
+// many cache keys in one store round trip. Remote backends pay one
 // network call per LookupByContentHash, which dominates the pre-embedding
 // phase on large indexes; implementing this lets the indexer ask once per
 // batch of files instead of once per chunk.
 type BatchEmbeddingCache interface {
 	EmbeddingCache
 
-	// LookupByContentHashes returns the embedding vector for each content hash
-	// that exists in the store. Hashes with no match are absent from the map.
-	LookupByContentHashes(ctx context.Context, contentHashes []string) (map[string][]float32, error)
+	// LookupByContentHashes returns the embedding vector for each key that
+	// matches a stored chunk. Keys with no match are absent from the map.
+	LookupByContentHashes(ctx context.Context, keys []CacheKey) (map[CacheKey][]float32, error)
 }

@@ -6,6 +6,7 @@ import (
 	"log"
 	"maps"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -452,17 +453,13 @@ func (idx *Indexer) indexFilesBatched(
 
 	// Resolve every chunk's content hash up front so remote stores answer in
 	// a few batched calls instead of one round trip per chunk.
-	var cachedVectors map[string][]float32
+	var cachedVectors map[store.CacheKey][]float32
 	if hasCache {
-		hashes := make([]string, 0, len(fileChunks))
+		var chunkInfos []ChunkInfo
 		for _, fd := range fileData {
-			for _, chunk := range fd.chunkInfos {
-				if chunk.ContentHash != "" {
-					hashes = append(hashes, chunk.ContentHash)
-				}
-			}
+			chunkInfos = append(chunkInfos, fd.chunkInfos...)
 		}
-		cachedVectors = lookupCachedVectors(ctx, cache, hashes)
+		cachedVectors = lookupCachedVectors(ctx, cache, chunkInfos)
 	}
 
 	// Pre-fill cached embeddings and filter out fully-cached files
@@ -486,8 +483,9 @@ func (idx *Indexer) indexFilesBatched(
 		vecs := make([][]float32, len(fd.chunkInfos))
 		allCached := true
 		for j, chunk := range fd.chunkInfos {
-			vec, found := cachedVectors[chunk.ContentHash]
-			if chunk.ContentHash == "" || !found {
+			key, cacheable := embeddingCacheKey(chunk)
+			vec, found := cachedVectors[key]
+			if !cacheable || !found {
 				allCached = false
 				continue
 			}
@@ -670,29 +668,45 @@ func (idx *Indexer) remapChunksToSource(chunks []ChunkInfo, filePath, source str
 // LookupByContentHashes call so request payloads stay small.
 const cacheLookupBatchSize = 500
 
-// lookupCachedVectors resolves content hashes to cached embedding vectors.
-// It uses the store's batched lookup when available and falls back to one
-// call per hash otherwise. Lookup failures are logged and treated as misses.
-func lookupCachedVectors(ctx context.Context, cache store.EmbeddingCache, hashes []string) map[string][]float32 {
-	found := make(map[string][]float32, len(hashes))
-	if len(hashes) == 0 {
+// embeddingCacheKey returns the cache key for a chunk, or false when the chunk
+// cannot use the cache. ContentHash covers the body only, but the embedded
+// text starts with the file path: only a vector embedded under the same
+// "File: <path>" header may be reused, and a chunk without that header must
+// be embedded afresh.
+func embeddingCacheKey(chunk ChunkInfo) (store.CacheKey, bool) {
+	contentPrefix := fmt.Sprintf("File: %s\n\n", chunk.FilePath)
+	if chunk.ContentHash == "" || !strings.HasPrefix(chunk.EmbedContent, contentPrefix) {
+		return store.CacheKey{}, false
+	}
+	return store.CacheKey{ContentHash: chunk.ContentHash, ContentPrefix: contentPrefix}, true
+}
+
+// lookupCachedVectors resolves the chunks' cache keys to cached embedding
+// vectors. It uses the store's batched lookup when available and falls back to
+// one call per key otherwise. Lookup failures are logged and treated as misses.
+func lookupCachedVectors(ctx context.Context, cache store.EmbeddingCache, chunks []ChunkInfo) map[store.CacheKey][]float32 {
+	found := make(map[store.CacheKey][]float32, len(chunks))
+	keys := make([]store.CacheKey, 0, len(chunks))
+	seen := make(map[store.CacheKey]struct{}, len(chunks))
+	for _, chunk := range chunks {
+		key, ok := embeddingCacheKey(chunk)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
 		return found
 	}
 
-	unique := make([]string, 0, len(hashes))
-	seen := make(map[string]struct{}, len(hashes))
-	for _, h := range hashes {
-		if _, dup := seen[h]; dup {
-			continue
-		}
-		seen[h] = struct{}{}
-		unique = append(unique, h)
-	}
-
 	if batchCache, ok := cache.(store.BatchEmbeddingCache); ok {
-		for start := 0; start < len(unique); start += cacheLookupBatchSize {
-			end := min(start+cacheLookupBatchSize, len(unique))
-			res, err := batchCache.LookupByContentHashes(ctx, unique[start:end])
+		for start := 0; start < len(keys); start += cacheLookupBatchSize {
+			end := min(start+cacheLookupBatchSize, len(keys))
+			res, err := batchCache.LookupByContentHashes(ctx, keys[start:end])
 			if err != nil {
 				log.Printf("Warning: cache lookup failed: %v", err)
 				continue
@@ -702,14 +716,14 @@ func lookupCachedVectors(ctx context.Context, cache store.EmbeddingCache, hashes
 		return found
 	}
 
-	for _, h := range unique {
-		vec, ok, err := cache.LookupByContentHash(ctx, h)
+	for _, key := range keys {
+		vec, ok, err := cache.LookupByContentHash(ctx, key.ContentHash, key.ContentPrefix)
 		if err != nil {
-			log.Printf("Warning: cache lookup failed for content hash %s: %v", h[:8], err)
+			log.Printf("Warning: cache lookup failed for content hash %.8s: %v", key.ContentHash, err)
 			continue
 		}
 		if ok {
-			found[h] = vec
+			found[key] = vec
 		}
 	}
 	return found

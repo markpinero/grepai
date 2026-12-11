@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -389,7 +390,7 @@ func TestGOBStore_LookupByContentHash(t *testing.T) {
 	})
 
 	// Lookup existing hash
-	vec, found, err := store.LookupByContentHash(ctx, "abc123")
+	vec, found, err := store.LookupByContentHash(ctx, "abc123", "")
 	if err != nil {
 		t.Fatalf("LookupByContentHash failed: %v", err)
 	}
@@ -401,12 +402,82 @@ func TestGOBStore_LookupByContentHash(t *testing.T) {
 	}
 
 	// Lookup non-existent hash
-	_, found, err = store.LookupByContentHash(ctx, "nonexistent")
+	_, found, err = store.LookupByContentHash(ctx, "nonexistent", "")
 	if err != nil {
 		t.Fatalf("LookupByContentHash failed: %v", err)
 	}
 	if found {
 		t.Fatal("Expected not found for non-existent hash")
+	}
+}
+
+// The content hash ignores the "File:" header that is embedded with the body:
+// a vector embedded under another path must not be reused (issue #366).
+func TestGOBStore_LookupByContentHashMatchesContentPrefix(t *testing.T) {
+	ctx := context.Background()
+	store := NewGOBStore(filepath.Join(t.TempDir(), "index.gob"))
+	if err := store.SaveChunks(ctx, []Chunk{
+		{ID: "a.go_0", FilePath: "a.go", Content: "File: a.go\n\nfunc f() {}", Vector: []float32{1, 0, 0}, ContentHash: "same-body"},
+		{ID: "b.go_0", FilePath: "b.go", Content: "File: b.go\n\nfunc f() {}", Vector: []float32{0, 1, 0}, ContentHash: "same-body"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		prefix string
+		want   []float32
+	}{
+		{"File: a.go\n\n", []float32{1, 0, 0}},
+		{"File: b.go\n\n", []float32{0, 1, 0}},
+		{"File: renamed.go\n\n", nil},
+	} {
+		vec, found, err := store.LookupByContentHash(ctx, "same-body", tc.prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found != (tc.want != nil) || !reflect.DeepEqual(vec, tc.want) {
+			t.Fatalf("prefix %q: got %v, %v; want %v", tc.prefix, vec, found, tc.want)
+		}
+	}
+}
+
+func TestGOBStore_LookupByContentHashesMatchesContentPrefix(t *testing.T) {
+	ctx := context.Background()
+	store := NewGOBStore(filepath.Join(t.TempDir(), "index.gob"))
+	if err := store.SaveChunks(ctx, []Chunk{
+		{ID: "a.go_0", FilePath: "a.go", Content: "File: a.go\n\nfunc f() {}", Vector: []float32{1, 0, 0}, ContentHash: "same-body"},
+		{ID: "b.go_0", FilePath: "b.go", Content: "File: b.go\n\nfunc f() {}", Vector: []float32{0, 1, 0}, ContentHash: "same-body"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[CacheKey][]float32{
+		{ContentHash: "same-body", ContentPrefix: "File: a.go\n\n"}: {1, 0, 0},
+		{ContentHash: "same-body", ContentPrefix: "File: b.go\n\n"}: {0, 1, 0},
+	}
+	// Every assignment order must give the same answer: the hash index keeps
+	// only one of the chunks sharing a hash.
+	for _, keys := range [][]CacheKey{
+		{
+			{ContentHash: "same-body", ContentPrefix: "File: a.go\n\n"},
+			{ContentHash: "same-body", ContentPrefix: "File: b.go\n\n"},
+			{ContentHash: "same-body", ContentPrefix: "File: renamed.go\n\n"},
+			{ContentHash: "other-body", ContentPrefix: "File: a.go\n\n"},
+		},
+		{
+			{ContentHash: "same-body", ContentPrefix: "File: renamed.go\n\n"},
+			{ContentHash: "same-body", ContentPrefix: "File: b.go\n\n"},
+			{ContentHash: "other-body", ContentPrefix: "File: a.go\n\n"},
+			{ContentHash: "same-body", ContentPrefix: "File: a.go\n\n"},
+		},
+	} {
+		got, err := store.LookupByContentHashes(ctx, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("lookup %v: got %v, want %v", keys, got, want)
+		}
 	}
 }
 

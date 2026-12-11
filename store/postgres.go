@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -373,16 +374,19 @@ func (s *PostgresStore) GetAllChunks(ctx context.Context) ([]Chunk, error) {
 	return chunks, rows.Err()
 }
 
-// LookupByContentHash queries the chunks table for a matching content hash and returns the vector.
-func (s *PostgresStore) LookupByContentHash(ctx context.Context, contentHash string) ([]float32, bool, error) {
+// LookupByContentHash queries the chunks table for a matching content hash and
+// returns the vector, which must have been embedded under contentPrefix.
+func (s *PostgresStore) LookupByContentHash(ctx context.Context, contentHash, contentPrefix string) ([]float32, bool, error) {
 	if contentHash == "" {
 		return nil, false, nil
 	}
 
 	var vec pgvector.Vector
 	err := s.pool.QueryRow(ctx,
-		`SELECT vector FROM chunks WHERE content_hash = $1 AND vector IS NOT NULL LIMIT 1`,
-		contentHash,
+		`SELECT vector FROM chunks
+		WHERE content_hash = $1 AND vector IS NOT NULL AND left(content, length($2::text)) = $2::text
+		LIMIT 1`,
+		contentHash, contentPrefix,
 	).Scan(&vec)
 
 	if err == pgx.ErrNoRows {
@@ -396,15 +400,32 @@ func (s *PostgresStore) LookupByContentHash(ctx context.Context, contentHash str
 }
 
 // LookupByContentHashes implements BatchEmbeddingCache with a single query.
-func (s *PostgresStore) LookupByContentHashes(ctx context.Context, contentHashes []string) (map[string][]float32, error) {
-	found := make(map[string][]float32, len(contentHashes))
+// The rows of a content hash are compared with the keys sharing that hash in
+// Go, since each key expects its own content prefix.
+func (s *PostgresStore) LookupByContentHashes(ctx context.Context, keys []CacheKey) (map[CacheKey][]float32, error) {
+	found := make(map[CacheKey][]float32, len(keys))
+	if len(keys) == 0 {
+		return found, nil
+	}
+
+	contentHashes := make([]string, 0, len(keys))
+	keysByHash := make(map[string][]CacheKey, len(keys))
+	for _, key := range keys {
+		if key.ContentHash == "" {
+			continue
+		}
+		if _, ok := keysByHash[key.ContentHash]; !ok {
+			contentHashes = append(contentHashes, key.ContentHash)
+		}
+		keysByHash[key.ContentHash] = append(keysByHash[key.ContentHash], key)
+	}
 	if len(contentHashes) == 0 {
 		return found, nil
 	}
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT DISTINCT ON (content_hash) content_hash, vector
-		FROM chunks WHERE content_hash = ANY($1) AND vector IS NOT NULL`,
+		`SELECT content_hash, content, vector FROM chunks
+		WHERE content_hash = ANY($1) AND vector IS NOT NULL`,
 		contentHashes,
 	)
 	if err != nil {
@@ -413,12 +434,17 @@ func (s *PostgresStore) LookupByContentHashes(ctx context.Context, contentHashes
 	defer rows.Close()
 
 	for rows.Next() {
-		var hash string
+		var hash, content string
 		var vec pgvector.Vector
-		if err := rows.Scan(&hash, &vec); err != nil {
+		if err := rows.Scan(&hash, &content, &vec); err != nil {
 			return nil, fmt.Errorf("failed to scan cached vector: %w", err)
 		}
-		found[hash] = vec.Slice()
+		for _, key := range keysByHash[hash] {
+			if _, ok := found[key]; ok || !strings.HasPrefix(content, key.ContentPrefix) {
+				continue
+			}
+			found[key] = vec.Slice()
+		}
 	}
 
 	return found, rows.Err()

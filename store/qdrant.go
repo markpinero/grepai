@@ -646,32 +646,50 @@ func (s *QdrantStore) GetAllChunks(ctx context.Context) ([]Chunk, error) {
 	return chunks, nil
 }
 
-// LookupByContentHash searches Qdrant for a point matching the content hash.
-func (s *QdrantStore) LookupByContentHash(ctx context.Context, contentHash string) ([]float32, bool, error) {
+// qdrantLookupLimit bounds the points (and vectors) read by one
+// LookupByContentHash call.
+const qdrantLookupLimit = 64
+
+// pointVector returns the dense vector stored with point, or nil.
+func pointVector(point *qdrant.RetrievedPoint) []float32 {
+	if point.Vectors == nil || point.Vectors.GetVector() == nil {
+		return nil
+	}
+	return point.Vectors.GetVector().GetDense().GetData()
+}
+
+// LookupByContentHash searches Qdrant for a point matching the content hash
+// and embedded under contentPrefix.
+func (s *QdrantStore) LookupByContentHash(ctx context.Context, contentHash, contentPrefix string) ([]float32, bool, error) {
 	if contentHash == "" {
 		return nil, false, nil
 	}
 
 	filter := s.filterWithNamespace(qdrant.NewMatch("content_hash", contentHash))
 
-	scrollResult, err := s.client.Scroll(ctx, &qdrant.ScrollPoints{
+	// Qdrant cannot match a payload prefix without a full-text index: check the
+	// content of the points sharing this content hash (usually one or a few).
+	// Only the first qdrantLookupLimit are checked: past that, a miss just
+	// re-embeds the chunk, which is cheaper than scanning every copy.
+	points, err := s.client.Scroll(ctx, &qdrant.ScrollPoints{
 		CollectionName: s.collectionName,
 		Filter:         filter,
-		Limit:          qdrant.PtrOf(uint32(1)),
+		Limit:          qdrant.PtrOf(uint32(qdrantLookupLimit)),
+		WithPayload:    qdrant.NewWithPayloadInclude("content"),
 		WithVectors:    qdrant.NewWithVectors(true),
 	})
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to lookup by content hash: %w", err)
 	}
 
-	if len(scrollResult) == 0 {
-		return nil, false, nil
-	}
-
-	point := scrollResult[0]
-	if point.Vectors != nil && point.Vectors.GetVector() != nil {
-		if dense := point.Vectors.GetVector().GetDense(); dense != nil {
-			return dense.GetData(), true, nil
+	// Stored content is sanitized (see buildChunkPayload): compare likewise.
+	contentPrefix = sanitizeUTF8(contentPrefix)
+	for _, point := range points {
+		if !strings.HasPrefix(point.GetPayload()["content"].GetStringValue(), contentPrefix) {
+			continue
+		}
+		if vec := pointVector(point); len(vec) > 0 {
+			return vec, true, nil
 		}
 	}
 
@@ -679,11 +697,27 @@ func (s *QdrantStore) LookupByContentHash(ctx context.Context, contentHash strin
 }
 
 // LookupByContentHashes implements BatchEmbeddingCache with one filtered
-// scroll for all hashes. Points sharing a content hash (worktrees, copied
+// scroll for all keys. Points sharing a content hash (worktrees, copied
 // files) all match the filter, so the limit leaves headroom for duplicates;
-// a hash crowded out past the limit is simply reported as a miss.
-func (s *QdrantStore) LookupByContentHashes(ctx context.Context, contentHashes []string) (map[string][]float32, error) {
-	found := make(map[string][]float32, len(contentHashes))
+// a hash crowded out past the limit is simply reported as a miss. Each
+// point's content is compared with the prefix of the keys sharing its hash.
+func (s *QdrantStore) LookupByContentHashes(ctx context.Context, keys []CacheKey) (map[CacheKey][]float32, error) {
+	found := make(map[CacheKey][]float32, len(keys))
+	if len(keys) == 0 {
+		return found, nil
+	}
+
+	keysByHash := make(map[string][]CacheKey, len(keys))
+	contentHashes := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key.ContentHash == "" {
+			continue
+		}
+		if _, ok := keysByHash[key.ContentHash]; !ok {
+			contentHashes = append(contentHashes, key.ContentHash)
+		}
+		keysByHash[key.ContentHash] = append(keysByHash[key.ContentHash], key)
+	}
 	if len(contentHashes) == 0 {
 		return found, nil
 	}
@@ -698,7 +732,7 @@ func (s *QdrantStore) LookupByContentHashes(ctx context.Context, contentHashes [
 		CollectionName: s.collectionName,
 		Filter:         filter,
 		Limit:          qdrant.PtrOf(uint32(limit)),
-		WithPayload:    qdrant.NewWithPayloadInclude("content_hash"),
+		WithPayload:    qdrant.NewWithPayloadInclude("content_hash", "content"),
 		WithVectors:    qdrant.NewWithVectors(true),
 	})
 	if err != nil {
@@ -706,17 +740,17 @@ func (s *QdrantStore) LookupByContentHashes(ctx context.Context, contentHashes [
 	}
 
 	for _, point := range scrollResult {
-		hashVal, ok := point.Payload["content_hash"]
-		if !ok {
+		hashKeys := keysByHash[point.GetPayload()["content_hash"].GetStringValue()]
+		if len(hashKeys) == 0 {
 			continue
 		}
-		hash := hashVal.GetStringValue()
-		if _, done := found[hash]; done {
-			continue
-		}
-		if point.Vectors != nil && point.Vectors.GetVector() != nil {
-			if dense := point.Vectors.GetVector().GetDense(); dense != nil && len(dense.GetData()) > 0 {
-				found[hash] = dense.GetData()
+		content := point.GetPayload()["content"].GetStringValue()
+		for _, key := range hashKeys {
+			if _, ok := found[key]; ok || !strings.HasPrefix(content, sanitizeUTF8(key.ContentPrefix)) {
+				continue
+			}
+			if vec := pointVector(point); len(vec) > 0 {
+				found[key] = vec
 			}
 		}
 	}

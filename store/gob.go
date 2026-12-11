@@ -399,43 +399,95 @@ func (s *GOBStore) GetAllChunks(ctx context.Context) ([]Chunk, error) {
 	return chunks, nil
 }
 
-// LookupByContentHash returns the cached vector for a content hash.
-func (s *GOBStore) LookupByContentHash(ctx context.Context, contentHash string) ([]float32, bool, error) {
+// LookupByContentHash returns the cached vector for a content hash embedded
+// under the expected content prefix.
+func (s *GOBStore) LookupByContentHash(ctx context.Context, contentHash, contentPrefix string) ([]float32, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	vec, ok := s.lookupVectorUnlocked(contentHash)
+	vec, ok := s.lookupVectorUnlocked(CacheKey{ContentHash: contentHash, ContentPrefix: contentPrefix})
 	return vec, ok, nil
 }
 
 // LookupByContentHashes implements BatchEmbeddingCache.
-func (s *GOBStore) LookupByContentHashes(ctx context.Context, contentHashes []string) (map[string][]float32, error) {
+func (s *GOBStore) LookupByContentHashes(ctx context.Context, keys []CacheKey) (map[CacheKey][]float32, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	found := make(map[string][]float32)
-	for _, h := range contentHashes {
-		if vec, ok := s.lookupVectorUnlocked(h); ok {
-			found[h] = vec
+	found := make(map[CacheKey][]float32, len(keys))
+	pending := make(map[CacheKey]struct{}, len(keys))
+	for _, key := range keys {
+		if _, indexed := s.byContentHash[key.ContentHash]; !indexed {
+			continue
+		}
+		if vec, ok := s.indexedVectorUnlocked(key); ok {
+			found[key] = vec
+			continue
+		}
+		pending[key] = struct{}{}
+	}
+
+	// The index keeps one chunk per hash, so another chunk sharing the hash may
+	// be the one carrying this prefix: scan once for the leftovers.
+	if len(pending) > 0 {
+		want := make(map[string][]CacheKey, len(pending))
+		for key := range pending {
+			want[key.ContentHash] = append(want[key.ContentHash], key)
+		}
+		for _, chunk := range s.chunks {
+			if len(chunk.Vector) == 0 {
+				continue
+			}
+			for _, key := range want[chunk.ContentHash] {
+				if _, ok := found[key]; ok || !strings.HasPrefix(chunk.Content, key.ContentPrefix) {
+					continue
+				}
+				found[key] = copyVector(chunk.Vector)
+			}
 		}
 	}
+
 	return found, nil
 }
 
-// lookupVectorUnlocked returns a copy of the vector for a content hash.
-// Caller must hold s.mu.
-func (s *GOBStore) lookupVectorUnlocked(contentHash string) ([]float32, bool) {
-	id, ok := s.byContentHash[contentHash]
+// lookupVectorUnlocked returns a copy of the vector cached for key. Caller
+// must hold s.mu.
+func (s *GOBStore) lookupVectorUnlocked(key CacheKey) ([]float32, bool) {
+	if _, indexed := s.byContentHash[key.ContentHash]; !indexed {
+		return nil, false
+	}
+	if vec, ok := s.indexedVectorUnlocked(key); ok {
+		return vec, true
+	}
+	// The index keeps one chunk per hash: another chunk sharing it may carry
+	// the expected prefix.
+	for _, chunk := range s.chunks {
+		if chunk.ContentHash == key.ContentHash && len(chunk.Vector) > 0 && strings.HasPrefix(chunk.Content, key.ContentPrefix) {
+			return copyVector(chunk.Vector), true
+		}
+	}
+	return nil, false
+}
+
+// indexedVectorUnlocked returns a copy of the vector of the one chunk the
+// content hash index points at, if that chunk carries key's prefix. Caller
+// must hold s.mu.
+func (s *GOBStore) indexedVectorUnlocked(key CacheKey) ([]float32, bool) {
+	id, ok := s.byContentHash[key.ContentHash]
 	if !ok {
 		return nil, false
 	}
 	chunk, ok := s.chunks[id]
-	if !ok || len(chunk.Vector) == 0 {
+	if !ok || len(chunk.Vector) == 0 || !strings.HasPrefix(chunk.Content, key.ContentPrefix) {
 		return nil, false
 	}
-	vec := make([]float32, len(chunk.Vector))
-	copy(vec, chunk.Vector)
-	return vec, true
+	return copyVector(chunk.Vector), true
+}
+
+func copyVector(vector []float32) []float32 {
+	vec := make([]float32, len(vector))
+	copy(vec, vector)
+	return vec
 }
 
 // cosineSimilarity calculates the cosine similarity between two vectors
