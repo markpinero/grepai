@@ -226,8 +226,8 @@ func (w *Watcher) flush() {
 	for _, event := range events {
 		select {
 		case w.events <- event:
-		default:
-			log.Printf("Event channel full, dropping event for %s", event.Path)
+		case <-w.done:
+			return
 		}
 	}
 }
