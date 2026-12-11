@@ -827,9 +827,9 @@ func TestPrepareFileChunks(t *testing.T) {
 			}
 		}
 
-		// Verify DeleteByFile was called
-		if !mockStore.delByFileCalled {
-			t.Error("expected DeleteByFile to be called")
+		// Previous chunks stay until the new ones are embedded
+		if mockStore.delByFileCalled {
+			t.Error("expected DeleteByFile not to be called while chunking")
 		}
 	})
 

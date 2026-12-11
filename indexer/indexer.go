@@ -272,8 +272,6 @@ type fileChunkData struct {
 	source     string
 }
 
-// prepareFileChunks processes files by deleting existing chunks and creating new chunks.
-// Returns the file data for storage and the file chunks for embedding.
 // preparedFileChunks holds the chunking outcome for a single file, produced
 // concurrently by prepareFileChunks.
 type preparedFileChunks struct {
@@ -282,14 +280,14 @@ type preparedFileChunks struct {
 	ok bool // false if the file produced no chunks and should be dropped
 }
 
-// prepareFileChunks processes files by deleting existing chunks and creating new chunks.
+// prepareFileChunks chunks files for embedding. Existing chunks stay in the
+// store so unchanged ones can be reused from the embedding cache; they are
+// replaced only once the new ones are embedded (see replaceFileData). A file
+// that no longer produces any chunk has its chunks deleted here.
 // Returns the file data for storage and the file chunks for embedding.
 //
-// Each file is independent (its own store delete + chunk generation), so this
-// runs concurrently across a bounded worker pool. On large repositories this
-// overlaps per-file store round trips (relevant for remote backends like
-// Postgres/Qdrant) with the CPU cost of chunking instead of paying both costs
-// strictly one file at a time.
+// Each file is independent, so this runs concurrently across a bounded
+// worker pool.
 func (idx *Indexer) prepareFileChunks(
 	ctx context.Context,
 	files []FileInfo,
@@ -302,13 +300,12 @@ func (idx *Indexer) prepareFileChunks(
 	for i := range files {
 		file := files[i]
 		g.Go(func() error {
-			if err := idx.store.DeleteByFile(gctx, file.Path); err != nil {
-				return fmt.Errorf("failed to delete existing chunks for %s: %w", file.Path, err)
-			}
-
 			embedContent, lineMap := idx.embeddingContent(gctx, file)
 			chunkInfos := idx.chunker.ChunkWithContext(file.Path, embedContent)
 			if len(chunkInfos) == 0 {
+				if err := idx.store.DeleteByFile(gctx, file.Path); err != nil {
+					return fmt.Errorf("failed to delete existing chunks for %s: %w", file.Path, err)
+				}
 				return nil
 			}
 
@@ -393,6 +390,23 @@ func (idx *Indexer) saveFileData(ctx context.Context, fd fileChunkData, chunks [
 		return fmt.Errorf("failed to save document for %s: %w", fd.file.Path, err)
 	}
 
+	return nil
+}
+
+// replaceFileData swaps a file's previous chunks for the new ones. If the
+// previous chunks cannot be deleted, they stay as they are. If saving fails
+// once they are gone, the file is dropped so the next scan sees it as not
+// indexed and retries it.
+func (idx *Indexer) replaceFileData(ctx context.Context, fd fileChunkData, chunks []store.Chunk, chunkIDs []string) error {
+	if err := idx.store.DeleteByFile(ctx, fd.file.Path); err != nil {
+		return fmt.Errorf("failed to delete existing chunks for %s: %w", fd.file.Path, err)
+	}
+	if err := idx.saveFileData(ctx, fd, chunks, chunkIDs); err != nil {
+		if rmErr := idx.RemoveFile(context.WithoutCancel(ctx), fd.file.Path); rmErr != nil {
+			log.Printf("Warning: failed to drop document for %s after indexing error: %v", fd.file.Path, rmErr)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -499,7 +513,7 @@ func (idx *Indexer) indexFilesBatched(
 		fd := fileData[pf.fdIndex]
 		idx.remapChunksToSource(fd.chunkInfos, fd.file.Path, fd.source, fd.lineMap)
 		chunks, chunkIDs := createStoreChunks(fd.chunkInfos, pf.vectors, now)
-		if err := idx.saveFileData(ctx, fd, chunks, chunkIDs); err != nil {
+		if err := idx.replaceFileData(ctx, fd, chunks, chunkIDs); err != nil {
 			return filesIndexed, chunksCreated, err
 		}
 		filesIndexed++
@@ -522,7 +536,7 @@ func (idx *Indexer) indexFilesBatched(
 			}
 			idx.remapChunksToSource(fd.chunkInfos, fd.file.Path, fd.source, fd.lineMap)
 			chunks, chunkIDs := createStoreChunks(fd.chunkInfos, embeddings, now)
-			if err := idx.saveFileData(ctx, fd, chunks, chunkIDs); err != nil {
+			if err := idx.replaceFileData(ctx, fd, chunks, chunkIDs); err != nil {
 				return filesIndexed, chunksCreated, err
 			}
 			filesIndexed++
