@@ -8,7 +8,7 @@ Local checkout: `~/Code/Labs/grepai-src`.
 ## Branch / version
 
 - `main` and `mark/local-harden` track the same tip
-- Version string: `0.35.0-mark.7`
+- Version string: `0.35.0-mark.10`
 - Remotes: `origin` → hi-high/grepai, `upstream` → yoanbernabeu/grepai
 
 ## Base harden (mark.1)
@@ -79,6 +79,10 @@ Workspace watch no longer re-embeds the whole tree on boot.
 - Measured on hum/storefront, 10 queries: Gemma put source first on 5 where nomic put `docs/behavior/*.md` first; nomic better on 2 (Gemma pulled `.scss` up); 3 ties. Same throughput (~27 chunks/s), index 25% smaller.
 - llama-server (Homebrew 0.6.0) cannot load Ollama's EmbeddingGemma GGUF (tensor count mismatch); on nomic it matched Ollama's throughput exactly, so Ollama stays the server.
 - Qwen3-Embedding 0.6B measured at 9 chunks/s, three times slower, for ~6 more MTEB-Code points; not adopted.
+
+## mark.10 (watcher no-drop)
+
+- `watcher.flush()` blocks on the event channel instead of dropping events when the 100-slot buffer is full. A large `git pull` used to lose thousands of events, leaving stale chunks until the next startup scan.
 
 ## Install
 
